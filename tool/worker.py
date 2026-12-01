@@ -6,12 +6,85 @@ import threading
 import time
 import uuid
 import logging
+import multiprocessing
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from processor.pipeline import analyze
 from utils.observability import METRICS, emit_event, set_trace_id, reset_trace_id, timer
 
 logger = logging.getLogger('opinion.worker')
+
+
+def _analysis_child(connection, task):
+    """Isolate blocked model/network work so timeout can actually stop it."""
+    if os.name != 'nt':
+        os.setsid()  # Own subprocesses such as the stdio MCP server.
+    trace_token = set_trace_id(task.get('trace_id') or None)
+    try:
+        with timer('opinion_worker_analysis_seconds', {}, 'worker_analysis', task_id=task['task_id']):
+            if task['payload'].get('analysis_kind') == 'douyin_attitude':
+                from processor.attitude_analysis import analyze as analyze_attitude
+                artifacts = analyze_attitude(task['payload'], task['report_id'])
+            else:
+                artifacts = analyze(task['payload']['query'], task['payload']['source_types'], task['report_id'])
+        connection.send(('ok', artifacts))
+    except Exception as exc:
+        connection.send(('error', f'{type(exc).__name__}: {exc}'))
+    finally:
+        connection.close()
+        reset_trace_id(trace_token)
+
+
+def bounded_analysis(task, lost, target=_analysis_child, lease_valid_until=None):
+    from utils.resilience import policy
+    context = multiprocessing.get_context('spawn')
+    receiving, sending = context.Pipe(duplex=False)
+    process = context.Process(target=target, args=(sending, task), daemon=True)
+    timeout = min(float(task.get('timeout_seconds', policy()['task_timeout_seconds'])), policy()['task_timeout_seconds'])
+    deadline = time.monotonic() + timeout
+    job = None
+    try:
+        process.start()
+        if os.name == 'nt':
+            from tool.windows_job import Job
+            job = Job()
+            job.assign_handle(process.sentinel)
+        sending.close()
+        while True:
+            if lease_valid_until and time.monotonic() >= lease_valid_until[0]:
+                lost.set()
+            if lost.is_set():
+                raise RuntimeError('LeaseLost: 分析已终止，禁止提交过期结果')
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('TaskTimeout: 分析达到执行时间上限')
+            if receiving.poll(min(0.1, remaining)):
+                try:
+                    kind, result = receiving.recv()
+                except EOFError:
+                    raise RuntimeError('AnalysisProcessExited: 分析子进程异常退出') from None
+                if kind != 'ok':
+                    raise RuntimeError(result)
+                return result
+    finally:
+        if process.pid:
+            if os.name != 'nt':
+                import signal
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=2)
+            if process.is_alive():
+                process.kill()
+                process.join(timeout=2)
+            process.close()
+        if job:
+            job.close()
+        receiving.close()
+        sending.close()
 
 class Worker:
     def __init__(self, coordinator, worker_id=None):
@@ -31,14 +104,19 @@ class Worker:
     def execute(self, task):
         stop = threading.Event()
         lost = threading.Event()
+        lease_valid_until = [time.monotonic() + float(task.get('lease_seconds', 30))]
         def heartbeat():
             while not stop.wait(5):
                 try:
+                    sent_at = time.monotonic()
                     if not self.call('heartbeat', {'task_id': task['task_id'], 'token': task['token']})['ok']:
                         lost.set()
                         return
+                    lease_valid_until[0] = sent_at + float(task.get('lease_seconds', 30))
                 except (OSError, URLError):
-                    pass
+                    if time.monotonic() >= lease_valid_until[0]:
+                        lost.set()
+                        return
         thread = threading.Thread(target=heartbeat, daemon=True)
         thread.start()
         trace_token = set_trace_id(task.get('trace_id') or None)
@@ -48,10 +126,14 @@ class Worker:
             emit_event('worker_task_started', task_id=task['task_id'], worker_id=self.id)
             payload = {'task_id': task['task_id'], 'token': task['token']}
             try:
-                with timer('opinion_worker_analysis_seconds', {'worker_id': self.id}, 'worker_analysis', task_id=task['task_id'], worker_id=self.id):
-                    payload['artifacts'] = analyze(task['payload']['query'], task['payload']['source_types'], task['report_id'])
+                payload['artifacts'] = bounded_analysis(task, lost, lease_valid_until=lease_valid_until)
+            except TimeoutError as exc:
+                payload['error'] = str(exc)
+                METRICS.inc('opinion_worker_task_failures_total', {'worker_id': self.id, 'reason': 'timeout'})
+                emit_event('worker_task_timeout', task_id=task['task_id'], worker_id=self.id)
             except Exception as exc:
                 payload['error'] = f'{type(exc).__name__}: {exc}'
+            if payload.get('error'):
                 METRICS.inc('opinion_worker_task_failures_total', {'worker_id': self.id})
             for attempt in range(3):
                 if lost.is_set():
@@ -73,6 +155,9 @@ class Worker:
                     METRICS.inc('opinion_worker_completion_retries_total', {'worker_id': self.id})
                     logger.warning('completion_retry task_id=%s attempt=%s', task['task_id'], attempt + 1)
                 stop.wait(min(8, (2 ** attempt)) + (0.1 * attempt))
+            else:
+                emit_event('worker_completion_exhausted', task_id=task['task_id'], worker_id=self.id,
+                           message='结果提交重试耗尽，等待租约回收；不继续派生重试')
         finally:
             stop.set()
             thread.join(timeout=2)

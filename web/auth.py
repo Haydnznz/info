@@ -95,7 +95,7 @@ def reset_password(username: str, reset_token: str, new_password: str) -> dict |
         return None
     os.environ[env_key] = new_password
     # Persist default-account changes when the project uses a local .env file.
-    env_path = Path(__file__).resolve().parent.parent / '.env'
+    env_path = Path(os.getenv('OPINION_ENV_FILE') or Path(__file__).resolve().parent.parent / '.env')
     if env_path.exists():
         lines = env_path.read_text(encoding='utf-8').splitlines()
         replaced = False

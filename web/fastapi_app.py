@@ -16,6 +16,9 @@ from .services import Service
 from .schemas import ConfigRequest, ForgotPasswordRequest, GraphQueryRequest, HistoryRequest, LoginRequest, ReportDeleteRequest, ReportUpdateRequest, SearchRequest
 from .auth import audit_event, authenticate, auth_enabled, current_user, issue_token, require_roles, reset_password, verify_token
 from utils.settings import APPS, ROOT
+from utils.resilience import ControlError
+from .schemas import QueueControlRequest
+from .schemas import AttitudeRequest, DouyinVideoRequest
 from utils.observability import METRICS, emit_event, new_trace_id, reset_trace_id, set_trace_id, get_trace_id, normalize_path
 
 
@@ -60,7 +63,7 @@ async def user_authentication(request: Request, call_next):
             response.headers['X-Trace-Id'] = request.state.trace_id
             METRICS.inc('opinion_http_requests_total', {'route': normalize_path(path), 'method': request.method, 'status': str(exc.status_code)})
             return response
-    if auth_enabled() and (path in ('/', '/index.html', '/graph-viewer', '/graph-viewer/') or path.startswith(('/graph-viewer/', '/report-viewer/', '/report-file/'))):
+    if auth_enabled() and (path in ('/', '/index.html', '/attitude', '/graph-viewer', '/graph-viewer/') or path.startswith(('/graph-viewer/', '/report-viewer/', '/report-file/'))):
         token = request.cookies.get('info_auth_token') or request.headers.get('Authorization', '').removeprefix('Bearer ').strip()
         try:
             if not token:
@@ -97,6 +100,14 @@ async def value_error_handler(request: Request, exc: ValueError):
 @app.exception_handler(KeyError)
 async def key_error_handler(request: Request, exc: KeyError):
     return JSONResponse(status_code=404, content={'ok': False, 'error': {'code': 'not_found', 'message': str(exc).strip(chr(39))}})
+
+
+@app.exception_handler(ControlError)
+async def control_error_handler(request: Request, exc: ControlError):
+    METRICS.inc('opinion_control_rejections_total', {'reason': exc.code})
+    return JSONResponse(status_code=exc.status,
+                        headers={'Retry-After': str(exc.retry_after)},
+                        content={'ok': False, 'error': {'code': exc.code, 'message': str(exc)}})
 
 
 def worker_auth(authorization: str = Header(default='')):
@@ -191,7 +202,7 @@ def output(app_name: str, user: dict = Depends(require_roles('operator', 'report
 @app.get('/api/test_log/{app_name}')
 def test_log(app_name: str, user: dict = Depends(require_roles('operator', 'report_viewer', 'admin'))):
     if app_name not in APPS: raise HTTPException(404, '未知应用')
-    path = ROOT / 'runtime/apps' / (app_name + '.log')
+    path = service.root / 'runtime/apps' / (app_name + '.log')
     return {'app_name': app_name, 'log': path.read_text(encoding='utf-8') if path.exists() else ''}
 
 
@@ -225,6 +236,26 @@ def task_logs(task_id: str, limit: int = Query(200, ge=1, le=1000), user: dict =
     return service.task_logs(task_id, limit)
 
 
+@app.get('/api/attitude/status')
+def attitude_status(user: dict = Depends(current_user)):
+    from input.douyin_comments import configured
+    return {'platform': 'douyin', 'gateway_configured': configured(), 'max_comments': 2000,
+            'method': 'rule_baseline', 'note': '视频链接解析不等同于评论获取；未配置接口时请导入评论。'}
+
+
+@app.post('/api/attitude/resolve')
+def resolve_douyin_video(request: DouyinVideoRequest, user: dict = Depends(require_roles('operator', 'admin'))):
+    from input.douyin_comments import resolve_video
+    return resolve_video(request.video)
+
+
+@app.post('/api/attitude/analyze')
+def submit_attitude(request: AttitudeRequest, user: dict = Depends(require_roles('operator', 'admin'))):
+    task = service.submit_attitude(request.model_dump())
+    audit_event(user, 'attitude_analyze', task['task_id'])
+    return JSONResponse(status_code=202, content=task)
+
+
 @app.get('/api/tasks')
 def tasks(limit: int = Query(100, ge=1, le=500), user: dict = Depends(require_roles('operator', 'report_viewer', 'admin'))):
     return {'tasks': service.tasks(limit)}
@@ -234,6 +265,20 @@ def tasks(limit: int = Query(100, ge=1, le=500), user: dict = Depends(require_ro
 def cancel_task(task_id: str, user: dict = Depends(require_roles('operator', 'admin'))):
     audit_event(user, 'cancel_task', task_id)
     return service.cancel_task(task_id)
+
+
+@app.post('/api/tasks/{task_id}/replay')
+def replay_task(task_id: str, user: dict = Depends(require_roles('admin'))):
+    result = service.replay_task(task_id)
+    audit_event(user, 'replay_task', task_id)
+    return JSONResponse(status_code=202, content=result)
+
+
+@app.post('/api/queue/control')
+def queue_control(request: QueueControlRequest, user: dict = Depends(require_roles('admin'))):
+    result = service.store.control_queue(request.paused, request.reason)
+    audit_event(user, 'pause_queue' if request.paused else 'resume_queue', request.reason)
+    return result
 
 
 @app.get('/api/events')
@@ -248,7 +293,7 @@ async def task_stream(task_id: str, user: dict = Depends(require_roles('operator
             state = service.store.task(task_id)
             if state:
                 yield 'event: task\ndata: ' + json.dumps(state, ensure_ascii=False) + '\n\n'
-                if state['status'] in ('succeeded', 'failed'): break
+                if state['status'] in ('succeeded', 'failed', 'cancelled'): break
             await asyncio.sleep(1)
     return StreamingResponse(stream(), media_type='text/event-stream')
 
@@ -367,6 +412,7 @@ def complete(payload: dict): return service.complete(payload)
 
 @app.get('/')
 @app.get('/index.html')
+@app.get('/attitude')
 @app.get('/graph-viewer')
 @app.get('/graph-viewer/{report_id}')
 @app.get('/report-viewer/{report_id}')
@@ -407,6 +453,11 @@ def frontend_script():
 @app.get('/styles.css')
 def frontend_styles():
     return FileResponse(ROOT / 'frontend/styles.css', media_type='text/css', headers={'Cache-Control': 'no-store, max-age=0'})
+
+
+@app.get('/attitude.js')
+def attitude_script():
+    return FileResponse(ROOT / 'frontend/attitude.js', media_type='application/javascript', headers={'Cache-Control': 'no-store, max-age=0'})
 
 
 def serve(host='127.0.0.1', port=9000):

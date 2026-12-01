@@ -13,8 +13,8 @@ COORDINATOR_URL = os.getenv('OPINION_COORDINATOR_URL', '')
 def main():
     parser = argparse.ArgumentParser(description='Distributed opinion analysis platform')
     parser.add_argument('role', nargs='?', default='all', choices=['all', 'api', 'worker'])
-    parser.add_argument('--host', default='127.0.0.1')
-    parser.add_argument('--port', type=int, default=config().get('system', {}).get('port', 9000))
+    parser.add_argument('--host', default=os.getenv('OPINION_API_HOST', '127.0.0.1'))
+    parser.add_argument('--port', type=int, default=int(os.getenv('OPINION_API_PORT') or config().get('system', {}).get('port', 9000)))
     parser.add_argument('--coordinator', default=COORDINATOR_URL)
     parser.add_argument('--worker-id')
     parser.add_argument('--workers', type=int, default=2)
@@ -60,4 +60,6 @@ def main():
 
 
 if __name__ == '__main__':
+    import multiprocessing
+    multiprocessing.freeze_support()
     main()

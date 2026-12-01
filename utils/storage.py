@@ -6,6 +6,7 @@ import uuid
 import random
 from contextlib import contextmanager
 from .settings import APPS, DATA, LEASE_SECONDS, now
+from .resilience import ControlError, policy
 
 class Store:
     def __init__(self, root=DATA):
@@ -36,28 +37,40 @@ class Store:
                     timestamp TEXT NOT NULL, context TEXT DEFAULT '{}');
                 CREATE INDEX IF NOT EXISTS idx_task_logs_task ON task_logs(task_id,id);
             ''')
+            # Additive migration: existing tasks and reports stay readable.
+            columns = {row['name'] for row in db.execute('PRAGMA table_info(tasks)')}
+            if 'execution_deadline' not in columns:
+                db.execute('ALTER TABLE tasks ADD COLUMN execution_deadline REAL DEFAULT 0')
+            db.execute('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status,created_at,id)')
+            db.execute('INSERT OR IGNORE INTO kv VALUES (?,?)', ('queue_control', json.dumps({'paused': False, 'reason': ''})))
             for k, v in [('system', 'offline'), ('forum', 'idle')] + [
                 ('app:' + a, {'status': 'stopped', 'output': '', 'error': '', 'started_at': None}) for a in APPS]:
                 db.execute('INSERT OR IGNORE INTO kv VALUES (?,?)', (k, json.dumps(v)))
 
     @contextmanager
     def transaction(self):
-        last = None
+        # Retry acquiring the transaction, never re-enter a contextmanager's
+        # body after yield (a second yield would hide the original exception).
         for attempt in range(6):
             db = sqlite3.connect(self.path, timeout=30, isolation_level=None)
             db.row_factory = sqlite3.Row
             try:
                 db.execute('PRAGMA busy_timeout=30000')
                 db.execute('BEGIN IMMEDIATE')
-                yield db
-                db.commit(); db.close(); return
+                break
             except sqlite3.OperationalError as exc:
-                db.rollback(); db.close(); last = exc
-                if 'locked' not in str(exc).lower() and 'busy' not in str(exc).lower(): raise
+                db.close()
+                if attempt == 5 or ('locked' not in str(exc).lower() and 'busy' not in str(exc).lower()):
+                    raise
                 time.sleep((0.01 * (2 ** attempt)) + random.random() * 0.01)
-            except Exception:
-                db.rollback(); db.close(); raise
-        raise last
+        try:
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
 
     def get(self, key):
         with self.transaction() as db:
@@ -88,14 +101,53 @@ class Store:
             return [dict(id=r['id'], type=r['type'], timestamp=r['timestamp'], payload=json.loads(r['payload']))
                     for r in db.execute('SELECT * FROM events WHERE id>? ORDER BY id LIMIT 200', (after,))]
 
+    def _admission(self, db):
+        control = json.loads(db.execute("SELECT value FROM kv WHERE key='queue_control'").fetchone()[0])
+        if control['paused']:
+            raise ControlError('queue_paused', '任务队列已暂停接收与派发', 503)
+        system = json.loads(db.execute("SELECT value FROM kv WHERE key='system'").fetchone()[0])
+        app = json.loads(db.execute("SELECT value FROM kv WHERE key='app:topic_search'").fetchone()[0])
+        if system != 'online' or app['status'] != 'running':
+            raise ValueError('请先启动系统和 topic_search 应用')
+        active = db.execute("SELECT COUNT(*) FROM tasks WHERE status IN ('queued','running')").fetchone()[0]
+        if active >= policy()['max_active_tasks']:
+            raise ControlError('queue_full', '任务队列已满，请稍后重试', 429)
+
+    def control_queue(self, paused, reason=''):
+        value = {'paused': bool(paused), 'reason': str(reason)[:500], 'updated_at': now()}
+        with self.transaction() as db:
+            db.execute("UPDATE kv SET value=? WHERE key='queue_control'", (json.dumps(value, ensure_ascii=False),))
+            db.execute('INSERT INTO events(type,payload,timestamp) VALUES (?,?,?)',
+                       ('queue_control', json.dumps(value, ensure_ascii=False), now()))
+        return value
+
+    def replay(self, task_id):
+        """Create a new task, retaining the failed attempt and its logs."""
+        with self.transaction() as db:
+            old = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
+            if old is None:
+                raise KeyError('任务不存在')
+            if old['status'] != 'failed':
+                raise ControlError('not_failed', '只能重放失败任务')
+            # Prevent repeated clicks from making simultaneous active replays.
+            for row in db.execute("SELECT payload FROM tasks WHERE status IN ('queued','running')"):
+                if json.loads(row['payload']).get('replay_of') == task_id:
+                    raise ControlError('replay_active', '该失败任务已有待处理的重放任务')
+            self._admission(db)
+            payload = json.loads(old['payload'])
+            payload['replay_of'] = task_id
+            tid = 'T' + uuid.uuid4().hex
+            db.execute('INSERT INTO tasks(id,payload,status,created_at,updated_at) VALUES (?,?,?,?,?)',
+                       (tid, json.dumps(payload, ensure_ascii=False), 'queued', now(), now()))
+            db.execute('INSERT INTO task_logs(task_id,level,event,message,timestamp,context) VALUES (?,?,?,?,?,?)',
+                       (tid, 'INFO', 'manual_replay', '管理员创建失败任务的重放', now(), json.dumps({'replay_of': task_id})))
+        return tid
+
     def enqueue(self, payload):
         tid = 'T' + uuid.uuid4().hex
         with self.transaction() as db:
             # Admission check and insert must be in the same transaction as stop.
-            system = json.loads(db.execute("SELECT value FROM kv WHERE key='system'").fetchone()[0])
-            app = json.loads(db.execute("SELECT value FROM kv WHERE key='app:topic_search'").fetchone()[0])
-            if system != 'online' or app['status'] != 'running':
-                raise ValueError('请先启动系统和 topic_search 应用')
+            self._admission(db)
             db.execute('INSERT INTO tasks(id,payload,status,created_at,updated_at) VALUES (?,?,?,?,?)',
                        (tid, json.dumps(payload, ensure_ascii=False), 'queued', now(), now()))
             db.execute('INSERT INTO task_logs(task_id,level,event,message,timestamp,context) VALUES (?,?,?,?,?,?)',
@@ -121,6 +173,8 @@ class Store:
             value = dict(row)
             value.pop('token', None)
             value['payload'] = json.loads(value['payload']) if value['payload'] else None
+            if isinstance(value['payload'], dict) and value['payload'].get('analysis_kind') == 'douyin_attitude':
+                value['payload'].pop('comments', None)  # Keep history lightweight; detail retains evidence.
             value['result'] = json.loads(value['result']) if value['result'] else None
             if isinstance(value['result'], dict):
                 value['result'] = {'report_id': value['result'].get('report_id'), 'query': value['result'].get('query')}
@@ -141,27 +195,38 @@ class Store:
 
     def claim(self, worker):
         with self.transaction() as db:
+            timestamp = time.time()
+            expired = db.execute("SELECT id FROM tasks WHERE status='running' AND execution_deadline>0 AND execution_deadline<=?", (timestamp,)).fetchall()
+            for task in expired:
+                db.execute("UPDATE tasks SET status='failed',error='task_deadline_exceeded',updated_at=? WHERE id=?", (now(), task['id']))
+                db.execute('INSERT INTO task_logs(task_id,level,event,message,timestamp,context) VALUES (?,?,?,?,?,?)',
+                           (task['id'], 'ERROR', 'deadline_exceeded', '任务达到执行时间上限，等待人工处理', now(), '{}'))
             # At least once delivery: expired work can be reclaimed, bounded to 3 attempts.
             db.execute("UPDATE tasks SET status='failed',error='worker lease expired after 3 attempts' WHERE status='running' AND lease_until<? AND attempts>=3", (time.time(),))
             db.execute("UPDATE tasks SET status='queued',worker_id=NULL,token=NULL WHERE status='running' AND lease_until<? AND attempts<3", (time.time(),))
+            control = json.loads(db.execute("SELECT value FROM kv WHERE key='queue_control'").fetchone()[0])
+            if control['paused']:
+                return None
             row = db.execute("SELECT * FROM tasks WHERE status='queued' ORDER BY created_at,id LIMIT 1").fetchone()
             if not row:
                 return None
             token = uuid.uuid4().hex
-            db.execute("UPDATE tasks SET status='running',worker_id=?,token=?,lease_until=?,attempts=attempts+1,updated_at=? WHERE id=?",
-                       (worker, token, time.time() + LEASE_SECONDS, now(), row['id']))
+            deadline = time.time() + policy()['task_timeout_seconds']
+            db.execute("UPDATE tasks SET status='running',worker_id=?,token=?,lease_until=?,attempts=attempts+1,updated_at=?,execution_deadline=? WHERE id=?",
+                       (worker, token, time.time() + LEASE_SECONDS, now(), deadline, row['id']))
             db.execute('INSERT INTO task_logs(task_id,level,event,message,timestamp,context) VALUES (?,?,?,?,?,?)',
                        (row['id'], 'INFO', 'claimed', '任务已被 Worker 领取', now(), json.dumps({'worker_id': worker}, ensure_ascii=False)))
             return {'task_id': row['id'], 'payload': json.loads(row['payload']), 'token': token,
-                    'report_id': 'R' + row['id'][1:], 'lease_seconds': LEASE_SECONDS,
+                    'report_id': 'R' + row['id'][1:], 'lease_seconds': LEASE_SECONDS, 'execution_deadline': deadline,
+                    'timeout_seconds': policy()['task_timeout_seconds'],
                     'trace_id': json.loads(row['payload']).get('trace_id', '')}
 
     def heartbeat(self, worker, info, task_id=None, token=None):
         with self.transaction() as db:
             db.execute('INSERT OR REPLACE INTO workers VALUES (?,?,?)', (worker, time.time(), json.dumps(info)))
             if task_id:
-                cur = db.execute("UPDATE tasks SET lease_until=? WHERE id=? AND token=? AND worker_id=? AND status='running' AND lease_until>?",
-                                 (time.time() + LEASE_SECONDS, task_id, token, worker, time.time()))
+                cur = db.execute("UPDATE tasks SET lease_until=? WHERE id=? AND token=? AND worker_id=? AND status='running' AND lease_until>? AND (execution_deadline=0 OR execution_deadline>?)",
+                                 (time.time() + LEASE_SECONDS, task_id, token, worker, time.time(), time.time()))
                 return cur.rowcount == 1
         return True
 

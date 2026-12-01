@@ -3,10 +3,14 @@ services:
     build: .
     command: ["python", "app.py", "api", "--host", "0.0.0.0", "--port", "9000"]
     ports:
-      - "9000:9000"
+      - "${OPINION_API_HOST:-127.0.0.1}:${OPINION_API_PORT:-9000}:9000"
+    env_file: .env
     environment:
       OPINION_WORKER_TOKEN: ${OPINION_WORKER_TOKEN:?Set OPINION_WORKER_TOKEN in your environment}
+      AUTH_SECRET: ${AUTH_SECRET:?Generate .env using python tool/configure.py}
       OPINION_DATA_DIR: /data
+      INTERNAL_DATA_DIR: /app/data/internal
+      BGE_DEVICE: cpu
     volumes:
       - opinion-data:/data
     restart: unless-stopped
@@ -18,8 +22,13 @@ services:
   worker:
     build: .
     command: ["python", "app.py", "worker", "--coordinator", "http://coordinator:9000"]
+    env_file: .env
     environment:
       OPINION_WORKER_TOKEN: ${OPINION_WORKER_TOKEN:?Set OPINION_WORKER_TOKEN in your environment}
+      # Worker logs are local; workers never share the coordinator database.
+      OPINION_DATA_DIR: /worker-data
+      INTERNAL_DATA_DIR: /app/data/internal
+      BGE_DEVICE: cpu
     depends_on:
       coordinator:
         condition: service_healthy

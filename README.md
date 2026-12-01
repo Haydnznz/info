@@ -1,5 +1,26 @@
 # 舆情分析平台
 
+Windows 用户可使用桌面启动器，双击启动本机服务并打开浏览器，无需安装 Python。构建方式、数据目录和能力边界见 [Windows 启动程序](docs/WINDOWS.md)。
+
+面试讲解、架构流程、技术选型、量化证据和高频问题见 [面试讲解与技术说明](docs/INTERVIEW_GUIDE.md)。
+
+新增 [抖音评论与态度分析](docs/DOUYIN_ATTITUDE.md)：支持视频链接解析、评论 CSV/JSON 导入、可配置评论网关，以及异步情绪/目标态度初筛、证据列表、报告和图谱。只有视频链接时尚不能保证直接读取评论，在线采集需真实链接和数据接口验证。
+
+## 在另一台电脑上部署
+
+推荐使用 Python 3.12 + Docker Compose。基础模式支持 CPU 和内部示例数据，不要求 CUDA、BGE 模型或外部数据库。
+
+```shell
+git clone <你的 GitHub 仓库 HTTPS 地址> info
+cd info
+python tool/configure.py
+docker compose up -d --build --scale worker=2
+```
+
+打开 `.env` 查看生成的管理员密码，访问 http://127.0.0.1:9000 。登录后启动整体服务，检索 `部署演示` 并只选择内部数据，检查报告和图谱。已有 `.env` 时保留它并跳过初始化。源码安装、局域网访问、模型/数据库接入、更新备份和开源发布事项见 [跨电脑部署指南](docs/DEPLOYMENT.md)。
+
+新部署轻量依赖使用 `requirements-runtime.txt`；下方全量依赖包含可选模型和训练包。原有本机 `.env` 不会被本次调整覆盖。
+
 这是一个分布式舆情分析平台。当前环境依赖已记录在 `requirements.txt`，覆盖 FastAPI/Uvicorn、LangGraph/LangChain、OpenAI、Milvus、MinIO、MongoDB、向量模型和数据处理组件。后端拆分为 Coordinator（控制节点）和可水平扩展的 HTTP Worker。
 
 依赖安装：
@@ -76,7 +97,7 @@ Invoke-RestMethod http://127.0.0.1:9000/api/auth/login -Method Post -ContentType
 
 ## BGE-M3 与 Milvus
 
-`.env` 支持本地 BGE-M3：`BGE_M3_PATH`、`BGE_M3`、`BGE_DEVICE` 和 `BGE_FP16`。当前本机已验证本地模型可输出 1024 维向量。Milvus 连接优先读取 `MILVUS_URL`，也兼容 `MILVUS_URI` 或 `MILVUS_HOST`/`MILVUS_PORT`；服务不可达时任务会保留规则分析，并在 `analysis_stages.embedding` 标记 `unavailable`，不会伪造向量检索结果。`D:\\Ubuntu\\2` 是 Milvus Compose 文件目录。
+`.env` 支持本地 BGE-M3：`BGE_M3_PATH`、`BGE_M3`、`BGE_DEVICE` 和 `BGE_FP16`。Milvus 连接优先读取 `MILVUS_URL`，也兼容 `MILVUS_URI` 或 `MILVUS_HOST`/`MILVUS_PORT`；服务不可达时保留规则分析，并标记向量阶段 `unavailable`。基础部署设置 `MILVUS_ENABLED=false`，不会加载模型；启用时需安装模型运行依赖并配置本机模型路径。
 
 LLM LangGraph 由 `LLM_ENABLED=true` 和 `OPENAI_API_KEY` 显式启用；未配置时结果中的 `llm_status` 为 `unavailable`。多媒体处理位于 `processor/media_pipeline.py`，关键帧需要 FFmpeg，OCR/ASR 通过注入客户端或 OpenAI 兼容接口接入。
 
@@ -104,6 +125,48 @@ runtime/observability.jsonl
 
 事件包含 HTTP 请求、任务入队/成功/失败、Worker 执行和 LangGraph 分析阶段耗时。指标注册表是进程级的，Prometheus 应分别抓取 Coordinator；任务状态和业务结果仍以 SQLite、报告和图谱文件为准。
 
+## 可量化性能基准
+
+项目提供可重复运行的队列性能基准脚本，默认以 32 个提交线程和 64 个竞争 Worker 模拟 500 个任务。它使用临时数据目录和确定性分析产物，不访问外部搜索、LLM、Milvus 或 MongoDB，因此结果反映 Coordinator 的持久化队列能力。
+
+```powershell
+python benchmarks/performance_benchmark.py --tasks 500
+```
+
+可调节并发度：
+
+```powershell
+python benchmarks/performance_benchmark.py `
+  --tasks 500 `
+  --submit-workers 32 `
+  --claim-workers 64 `
+  --complete-workers 32
+```
+
+每次运行生成 `runtime/performance/performance_*.html`（浏览器可视化报告）、`.json`（完整机器可读结果）和 `.csv`（可导入 Excel 绘图）。报告分别统计提交、竞争领取、结果提交，并显示吞吐量、P50/P95/P99、成功率、唯一领取和最终队列状态。领取与结果提交在同一批 Worker 中并行发生，两者墙钟窗口不能相加；有效墙钟为提交窗口加 Worker 生命周期窗口。P50/P95/P99 分别表示 50%、95%、99% 请求在该延迟以内完成。
+
+最近一次 500 任务实测（Windows 11、Python 3.14.3、32/64/32 并发）：提交、领取、完成均为 `500/500`，完成率 `100%`，唯一任务 ID `500`，唯一领取 ID `500`，重复领取 `0`，最终队列为 `succeeded=500, queued=0, running=0, failed=0`。提交吞吐 `103.504/s`，领取吞吐 `13.849/s`，结果提交吞吐 `13.849/s`；领取延迟 P50/P95/P99 为 `53.811/3535.877/13155.699 ms`，结果提交延迟 P50/P95/P99 为 `4006.552/4743.784/4790.584 ms`。有效墙钟 `40.934s`（提交窗口 `4.831s` + Worker 窗口 `36.103s`）。对应可视化文件为 `runtime/performance/performance_20261118_205544.html`。
+
+该基准是队列与任务生命周期基准，不等同于 500 个真实联网舆情分析任务；真实分析还应单独压测采集器、向量检索和 LLM，并记录外部服务延迟、限流和失败率。
+
+## 故障注入与容错验证
+
+新增队列容量、持久化暂停、可终止分析子进程、执行截止时间、MCP 超时/熔断和管理员失败重放。控制台提供“故障控制”，失败任务提供“修复后重放”；详见 [失败可控机制](docs/FAILURE_CONTROL.md)。验证并生成可视报告：`python benchmarks/failure_controls.py`。
+
+项目提供可重复的故障注入脚本，覆盖 Worker 执行中断、租约过期自动回收、重复完成任务、外部搜索超时、MongoDB 暂时不可用、Milvus 暂时不可用、Coordinator 重启和报告生成失败。注入只替换外部依赖或故障边界，队列、租约、幂等和持久化恢复使用真实实现。
+
+```powershell
+python benchmarks/fault_injection.py
+```
+
+脚本生成：
+
+- `runtime/fault-injection/fault_injection_*.html`：可视化场景结果、通过率、单场景耗时和观测详情；
+- `runtime/fault-injection/fault_injection_*.json`：完整结果；
+- `runtime/fault-injection/fault_injection_*.csv`：便于汇总和绘图。
+
+最近一次运行结果：8/8 场景符合预期，通过率 100%，总耗时 3016.399 ms。验证内容包括：Worker 中断后任务被第二个 Worker 接管并成功完成；过期租约重新入队且 token 轮换；重复完成返回 `duplicate=true`；搜索超时进入输入错误而不阻断流程；MongoDB 错误被记录；Milvus 降级为 `unavailable`；Coordinator 重启后从 SQLite 队列恢复；报告生成异常被明确抛出。最近报告：`runtime/fault-injection/fault_injection_20261118_210851.html`。
+
 ## 质量检查
 
 GitHub Actions 工作流位于 `.github/workflows/quality.yml`，在 `main`、`dev` 分支的 push 和 pull request 上执行 Ruff、现有单元/集成测试和 Playwright Chromium 浏览器冒烟测试。CI 使用轻量的 `requirements-ci.txt`，不会下载 BGE 等本地模型依赖。
@@ -116,4 +179,4 @@ python -m playwright install chromium
 python test/e2e/test_login_flow.py
 ```
 
-浏览器测试会在临时数据目录启动服务，验证未登录跳转、登录、报告 Markdown 新页面显示和退出登录。当前 Git remote 指向 Gitee；GitHub Actions 只有在代码推送到 GitHub 仓库后才会自动触发。你需要将仓库推送/镜像到 GitHub，并在 GitHub Actions 页面确认工作流已启用。
+浏览器测试会在临时数据目录启动服务，验证未登录跳转、登录、报告 Markdown 新页面显示和退出登录。部署工作流 `.github/workflows/deployment.yml` 另检查三平台源码部署和 Linux Compose 持久化。工作流需推送到 GitHub 后，在 Actions 页面确认实际结果。

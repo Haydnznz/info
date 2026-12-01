@@ -5,6 +5,7 @@ retryable, and independently replaceable while ``analyze()`` keeps the same
 signature and return shape for existing callers (Worker and tests).
 """
 from datetime import datetime
+import os
 from typing import List, TypedDict
 
 from input import collect_all
@@ -51,6 +52,9 @@ def _text(state):
 
 
 def _vector(state):
+    # Portable base installs do not download BGE or require a GPU/Milvus.
+    if os.getenv('MILVUS_ENABLED', 'true').lower() in ('false', '0', 'no', 'off'):
+        return {'vector_stage': {'status': 'disabled', 'indexed': 0}}
     try:
         vector_stage = index_sources(state['sources'], state['report_id'])
     except Exception as exc:

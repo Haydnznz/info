@@ -1,5 +1,7 @@
 # 舆情分析平台开发文档
 
+> 历史设计文档：部分章节描述早期标准库演示版本，与当前 FastAPI 实现不一致。部署请以 `docs/DEPLOYMENT.md` 和 `README.md` 为准，接口以运行服务的 `/docs` 为准。
+
 ## 1. 文档目的
 
 本文档用于说明当前代码的实现方式、运行方法、接口契约、数据目录、扩展边界和后续开发建议。当前版本是一个可运行的单进程演示版，目标是先打通“采集/分析请求 → 报告 → 图谱 → Web 查看”的闭环，后续可以将模拟逻辑替换为真实采集器、模型服务和持久化数据库。
@@ -387,7 +389,7 @@ uv run python app.py
 
 向量生成由 `processor/embedding.py` 统一封装，优先读取 `.env` 的 `BGE_M3_PATH`，本地模型不存在时明确抛出错误，不从网络静默下载。`processor/vector_retrieval.py` 将清洗后的来源入库并执行相似检索；Milvus schema 包含来源、报告、文本、类型、元数据和向量字段。
 
-Milvus Compose 在 `D:\\Ubuntu\\2`，当前虚拟机地址使用 `MILVUS_URL=http://192.168.10.129:19530`。该目录中的 `2695` 是虚拟机密码，不是 Milvus 凭据；如果服务启用认证，请在 `.env` 配置 `MILVUS_USER`、`MILVUS_PASSWORD` 或 `MILVUS_TOKEN`。
+Milvus 需单独部署，通过 `.env` 的 `MILVUS_URL` 配置可达地址；如果服务启用认证，配置 `MILVUS_USER`、`MILVUS_PASSWORD` 或 `MILVUS_TOKEN`。不要将主机登录凭据写入文档。
 
 ## LangGraph
 

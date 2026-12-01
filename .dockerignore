@@ -8,3 +8,12 @@ reports
 graphs
 .env
 tests
+.venv
+venv
+data
+benchmarks
+test
+.acl-diagnose
+*.log
+run_*.txt
+.env.*

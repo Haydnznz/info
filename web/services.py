@@ -7,6 +7,7 @@ import time
 from utils.observability import METRICS, emit_event, get_trace_id, timer
 from utils.settings import APPS, SOURCE_TYPES, DATA, config, now, read_json, write_json
 from utils.storage import Store
+from utils.resilience import policy
 from config.configuration import Configuration
 from web.forum import ForumService
 from web.graph import GraphService
@@ -36,6 +37,7 @@ class Service:
         return {'system_status': self.store.get('system'), 'apps': apps,
                 'forum': self.store.get('forum'), 'workers': workers,
                 'queue': counts,
+                'queue_control': self.store.get('queue_control'), 'failure_policy': policy(),
                 'running_apps': [a for a in APPS if apps[a]['status'] == 'running'],
                 'recent_errors': [v['error'] for v in apps.values() if v['error']]}
 
@@ -104,6 +106,27 @@ class Service:
     def tasks(self, limit=100):
         return self.store.tasks(limit)
 
+    def submit_attitude(self, body):
+        from input.douyin_comments import video_id, configured, parse_import
+        from utils.resilience import ControlError
+        query = body['query'].strip()
+        if not query:
+            raise ValueError('分析主题不能为空')
+        aweme_id = video_id(body['video'])
+        payload = {'analysis_kind': 'douyin_attitude', 'query': query, 'video_id': aweme_id,
+                   'source_types': ['forum_post'], 'target': body.get('target', '').strip(),
+                   'mode': body['mode'], 'trace_id': get_trace_id(),
+                   'task_name': '抖音态度：' + query, 'max_comments': body.get('max_comments', 200)}
+        if body['mode'] == 'gateway':
+            if not configured():
+                raise ControlError('douyin_not_configured', '尚未配置评论接口。可先导入评论文件；视频链接解析不等同于评论获取。', 503)
+        else:
+            comments, stats = parse_import(body.get('content', ''), body.get('file_format', 'json'), aweme_id)
+            payload.update(comments=comments, import_stats=stats)
+        tid = self.store.enqueue(payload)
+        emit_event('attitude_task_queued', task_id=tid, sample_count=len(payload.get('comments', [])))
+        return {'task_id': tid, 'status': 'queued', 'status_url': '/api/tasks/' + tid}
+
     def task_logs(self, task_id, limit=200):
         if not self.store.task(task_id):
             raise KeyError('任务不存在')
@@ -114,6 +137,11 @@ class Service:
         if status is None:
             raise KeyError('任务不存在')
         return {'ok': True, 'task_id': task_id, 'status': status}
+
+    def replay_task(self, task_id):
+        tid = self.store.replay(task_id)
+        emit_event('task_manual_replay', task_id=tid, replay_of=task_id)
+        return {'task_id': tid, 'status': 'queued', 'replay_of': task_id}
 
     def complete(self, body):
         tid, token, worker = body['task_id'], body['token'], body['worker_id']
@@ -126,6 +154,8 @@ class Service:
             if not row or row['status'] != 'running' or row['token'] != token or row['worker_id'] != worker or row['lease_until'] < time.time():
                 raise ValueError('租约已失效，不能提交结果')
             error = body.get('error')
+            if row['execution_deadline'] and row['execution_deadline'] <= time.time():
+                error = 'task_deadline_exceeded: 丢弃超时分析结果，等待人工处理'
             if error:
                 error = str(error)[:8000]
                 db.execute("UPDATE tasks SET status='failed',error=?,updated_at=? WHERE id=?", (error, now(), tid))

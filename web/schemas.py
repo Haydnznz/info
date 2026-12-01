@@ -42,6 +42,11 @@ class HistoryRequest(BaseModel):
     date: Optional[str] = None
 
 
+class QueueControlRequest(BaseModel):
+    paused: bool = Field(strict=True)
+    reason: str = Field(default='', max_length=500)
+
+
 class ReportUpdateRequest(BaseModel):
     model_config = {'extra': 'forbid'}
 
@@ -54,3 +59,17 @@ class ReportUpdateRequest(BaseModel):
 
 class ReportDeleteRequest(BaseModel):
     report_ids: List[str] = Field(min_length=1, max_length=100)
+
+
+class AttitudeRequest(BaseModel):
+    query: str = Field(min_length=1, max_length=200)
+    video: str = Field(min_length=1, max_length=1000)
+    target: str = Field(default='', max_length=200)
+    mode: str = Field(default='import', pattern='^(import|gateway)$')
+    file_format: str = Field(default='json', pattern='^(json|csv)$')
+    content: str = Field(default='', max_length=2*1024*1024)
+    max_comments: int = Field(default=200, ge=1, le=2000)
+
+
+class DouyinVideoRequest(BaseModel):
+    video: str = Field(min_length=1, max_length=1000)

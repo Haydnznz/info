@@ -177,19 +177,31 @@ def search(query, settings=None):
     if mode in ('sse', 'streamable-http', 'streamable_http'):
         if not os.getenv('MCP_SEARCH_URL'):
             return [], 'MCP_SEARCH_URL 未配置'
-        caller = _call_remote(query, limit)
+        call = _call_remote
     else:
         if not os.getenv('ASK_ECHO_SEARCH_INFINITY_API_KEY') and not (os.getenv('VOLCENGINE_ACCESS_KEY') and os.getenv('VOLCENGINE_SECRET_KEY')):
             return [], '未配置 ASK_ECHO_SEARCH_INFINITY_API_KEY 或 VOLCENGINE_ACCESS_KEY/VOLCENGINE_SECRET_KEY'
-        caller = _call_stdio(query, limit)
+        call = _call_stdio
+    breaker = None
+    ticket = None
     try:
-        result = _run(caller)
+        from utils.circuit_breaker import CircuitBreaker
+        from utils.settings import DATA
+        from utils.resilience import setting
+        breaker = CircuitBreaker(DATA)
+        ticket = breaker.acquire('doubao_search')
+        timeout = setting('MCP_TIMEOUT_SECONDS', 30, 0.1, 300)
+        result = _run(asyncio.wait_for(call(query, limit), timeout=timeout))
         payload = getattr(result, 'structuredContent', None) or {'content': getattr(result, 'content', [])}
         if getattr(result, 'isError', False):
             details = _text(payload)
             if not details:
                 details = '；'.join(_text(x) for x in (getattr(result, 'content', []) or []))
+            breaker.record('doubao_search', ticket, False)
             return [], '豆包 MCP 搜索工具返回错误：' + (details or '未知错误')[:800]
+        breaker.record('doubao_search', ticket, True)
         return _extract(payload, limit), None
     except Exception as exc:
+        if breaker is not None and ticket is not None:
+            breaker.record('doubao_search', ticket, False)
         return [], f'豆包 MCP 搜索失败：{type(exc).__name__}: {str(exc)[:800]}'
